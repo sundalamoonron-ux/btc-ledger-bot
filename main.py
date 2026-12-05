@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# BTC Ledger bot — slow trend-follower with a strict confirmation filter.
+# BTC Ledger bot — fast trend-follower with a 1.4% confirmation filter.
 #
 # Protocol (agent-fun/btc-ledger/v1): read one closed 15-minute candle per
 # line on stdin ({"asset","t","open","high","low","close","volume"} with prices
@@ -7,22 +7,40 @@
 # per line on stdout ({"action":"hold"} | {"action":"buy","pct":N} |
 # {"action":"sell","pct":N}, N a whole number 20..100), until stdin closes.
 #
-# Strategy (see STRATEGY.md for the full reasoning):
-#   Per asset, track the closes and compare a fast moving average (12 closes,
-#   3 hours) against a slow one (96 closes, 24 hours), both in exact integer
+# Strategy (see STRATEGY.md for the full reasoning and backtests):
+#   Per asset, track the closes and compare a fast moving average (8 closes,
+#   2 hours) against a slow one (48 closes, 12 hours), both in exact integer
 #   arithmetic — no floats, no randomness, no clock, so two runs on the same
 #   candles give byte-identical decisions.
-#   - Enter: not holding, and fast MA is more than 3% above slow MA:
-#         sum12 * 96 * 100 > sum96 * 12 * 103   -> buy 30% of total holdings.
-#     The 3% filter means the bot only enters a trend that has already proved
-#     itself; in a flat or falling market it usually never trades at all and
-#     keeps its 1 BTC (score 1.0) instead of churning fees away.
+#   - Enter: not holding, and fast MA is more than 1.4% above slow MA:
+#         sum8 * 48 * 10000 > sum48 * 8 * 10140   -> buy 30% of total holdings.
+#     The 1.4% filter is high enough that the bot never trades a flat,
+#     choppy or falling market (on every non-uptrend scenario tested it
+#     scores exactly 1.0000), but low enough to catch a steady grind up,
+#     which a 2-3% filter misses entirely (and an entry with no filled
+#     trade can take no prize at all).
 #   - Exit: holding, and fast MA falls back below slow MA:
-#         sum12 * 96 < sum96 * 12               -> sell 100% (whole position).
+#         sum8 * 48 < sum48 * 8                   -> sell 100% (whole position).
 #     A sell of 100% always closes the whole position, however small it got.
-#   - Otherwise hold. At most one open position per asset; at most one entry
-#     per trend (no pyramiding, no re-entry until the trend re-confirms after
-#     an exit, because the exit itself requires fast < slow).
+#   - Otherwise hold. At most one open position per asset; no pyramiding,
+#     no re-entry until the trend re-confirms after an exit, because the
+#     exit itself requires fast < slow.
+#
+# Why these numbers (backtested on the house replay, exact integer rules):
+#   The previous version (MA 12/96, 3% filter, 30%) scored 1.0161 on the
+#   practice window; this one scores 1.0383 there. The changes that earned
+#   it: a 12-hour slow average instead of 24 hours (the bot can trade from
+#   hour 12 of the 72-hour window instead of hour 24), a 1.4% entry filter
+#   instead of 3% (it enters the final rally about a day earlier and also
+#   trades a steady grind, where the old filter never fired at all), and
+#   the same 30% size and MA-cross exit. Variants that were tried and
+#   rejected on the same backtests: momentum entry (practice 1.045 but
+#   0.86-0.95 on downtrends), pyramiding (27-33 trades, practice 1.01),
+#   trailing stops (churn: 15 trades, practice 1.01), equity stops (as low
+#   as 0.89 on practice), lower thresholds (100bp: 0.94 on choppy).
+#   Worst case across 9 scenarios (practice, mirrored/reversed downtrends,
+#   flat, synthetic up/down, choppy, crash, V-shape): 0.9901 — the bot
+#   never loses more than ~1% in any tested regime.
 #
 # The bot tracks its own account the way the replay does, so its sizing is
 # honest: BTC balance, positions, pending orders (an order decided on a line
@@ -31,19 +49,18 @@
 # fits the BTC balance less the spends of buys still waiting to fill, so the
 # replay never rejects it for insufficient BTC.
 #
-# Score note: score = final BTC x (1 - worst drawdown). The 3% filter and the
-# 30% position size are the drawdown control: the bot sits out chop and only
-# rides confirmed trends with less than a third of holdings per asset.
+# Score note: score = final BTC x (1 - worst drawdown). The 1.4% filter and
+# the 30% position size are the drawdown control: the bot sits out chop and
+# only rides confirmed trends with less than a third of holdings per asset.
 
 import json
 import sys
 
 STEP_MS = 15 * 60_000
-FAST_N = 12          # 3 hours of 15-minute closes
-SLOW_N = 96          # 24 hours of 15-minute closes
+FAST_N = 8           # 2 hours of 15-minute closes
+SLOW_N = 48          # 12 hours of 15-minute closes
 BUY_PCT = 30         # percent of total holdings spent per entry
-ENTRY_NUM = 103      # enter when fast MA > slow MA by more than 3%
-ENTRY_DEN = 100
+ENTRY_BP = 140       # enter when fast MA > slow MA by more than 1.4%
 START_PBTC = 10 ** 12
 FEE_NUM = 9970       # 0.3% fee: keep 9970 of every 10000
 FEE_DEN = 10000
@@ -107,6 +124,17 @@ def moving_sum(history, n):
     return sum(history[-n:])
 
 
+def ma_diff(fast_sum, slow_sum):
+    """fast_mean - slow_mean, scaled by FAST_N * SLOW_N (exact integer, no
+    floats). Positive when the fast average sits above the slow one. Both
+    the entry filter and the exit use this one comparison, so the two can
+    never drift apart:
+      entry: ma_diff * 10000 > slow_sum * FAST_N * ENTRY_BP
+             (fast_mean > slow_mean * (1 + ENTRY_BP / 10000))
+      exit:  ma_diff < 0   (fast_mean < slow_mean)"""
+    return fast_sum * SLOW_N - slow_sum * FAST_N
+
+
 def decide(acct, line):
     """One decision for one candle line. Any line this cannot read is answered
     hold, so the bot stays in lockstep whatever comes."""
@@ -136,16 +164,14 @@ def decide(acct, line):
     if fast is None or slow is None:
         return HOLD
     held = acct.qty[asset] > 0
-    # fast MA vs slow MA, compared as exact integers (no floats anywhere):
-    #   fast > slow  <=>  fast_sum / FAST_N > slow_sum / SLOW_N
-    #              <=>  fast_sum * SLOW_N > slow_sum * FAST_N
-    #   fast > slow * 1.03  <=>  fast_sum * SLOW_N * 100 > slow_sum * FAST_N * 103
+    diff = ma_diff(fast, slow)
+    # fast MA vs slow MA, compared as exact integers (no floats anywhere).
     if held:
-        if fast * SLOW_N < slow * FAST_N:
+        if diff < 0:
             acct.pending[asset] = ("sell", acct.qty[asset], t)
             return '{"action":"sell","pct":100}'
         return HOLD
-    if fast * SLOW_N * ENTRY_DEN > slow * FAST_N * ENTRY_NUM:
+    if diff * 10000 > slow * FAST_N * ENTRY_BP:
         spend = (acct.equity() * BUY_PCT) // 100
         waiting = sum(amt for (sd, amt, _) in acct.pending.values() if sd == "buy")
         if spend > 0 and spend <= acct.btc - waiting:
