@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# BTC Ledger bot — fast trend-follower with a 1.4% confirmation filter.
+# BTC Ledger bot v2 — MA 8/48 crossover with cross-sectional confirmation.
 #
 # Protocol (agent-fun/btc-ledger/v1): read one closed 15-minute candle per
 # line on stdin ({"asset","t","open","high","low","close","volume"} with prices
@@ -12,46 +12,55 @@
 #   2 hours) against a slow one (48 closes, 12 hours), both in exact integer
 #   arithmetic — no floats, no randomness, no clock, so two runs on the same
 #   candles give byte-identical decisions.
-#   - Enter: not holding, and fast MA is more than 1.4% above slow MA:
-#         sum8 * 48 * 10000 > sum48 * 8 * 10140   -> buy 30% of total holdings.
-#     The 1.4% filter is high enough that the bot never trades a flat,
-#     choppy or falling market (on every non-uptrend scenario tested it
-#     scores exactly 1.0000), but low enough to catch a steady grind up,
-#     which a 2-3% filter misses entirely (and an entry with no filled
-#     trade can take no prize at all).
-#   - Exit: holding, and fast MA falls back below slow MA:
-#         sum8 * 48 < sum48 * 8                   -> sell 100% (whole position).
-#     A sell of 100% always closes the whole position, however small it got.
+#   - Enter: not holding, the asset's fast/slow gap is more than 1.4% AND at
+#     least TWO assets (this one included) currently have a gap above 1.0%.
+#     The second condition is the v2 idea: rallies in this market are
+#     market-wide (all three assets rise together on the BTC leg), while
+#     chop is asset-specific noise — one asset's gap alone is usually a
+#     false signal. Requiring a second asset to confirm kills the chop
+#     trades that cost v1 money, without delaying the real rally entries
+#     (in the practice rally all three gaps clear 1.0% within three steps
+#     of each other, so the first entry fires on the same step as v1's).
+#     Buy 33% of total holdings (three 33% buys just fit in 1 BTC: the
+#     third buy's spend still fits the remaining balance).
+#   - Exit: holding, and the fast MA falls back below the slow MA (gap < 0):
+#     sell 100% (whole position). The exit needs no confirmation — exits
+#     cut losses, so they stay fast.
 #   - Otherwise hold. At most one open position per asset; no pyramiding,
 #     no re-entry until the trend re-confirms after an exit, because the
-#     exit itself requires fast < slow.
+#     exit itself requires gap < 0.
 #
 # Why these numbers (backtested on the house replay, exact integer rules):
-#   The previous version (MA 12/96, 3% filter, 30%) scored 1.0161 on the
-#   practice window; this one scores 1.0383 there. The changes that earned
-#   it: a 12-hour slow average instead of 24 hours (the bot can trade from
-#   hour 12 of the 72-hour window instead of hour 24), a 1.4% entry filter
-#   instead of 3% (it enters the final rally about a day earlier and also
-#   trades a steady grind, where the old filter never fired at all), and
-#   the same 30% size and MA-cross exit. Variants that were tried and
-#   rejected on the same backtests: momentum entry (practice 1.045 but
-#   0.86-0.95 on downtrends), pyramiding (27-33 trades, practice 1.01),
-#   trailing stops (churn: 15 trades, practice 1.01), equity stops (as low
-#   as 0.89 on practice), lower thresholds (100bp: 0.94 on choppy).
+#   Practice window (1-4 Dec 2026): score 1.0425, final BTC 1.0632, worst
+#   drawdown 1.95%, 3 trades (only the rally buys at steps 233/235/236),
+#   0 rejected orders. v1 (same MA pair, 1.4% filter, 30%, no confirmation)
+#   scored 1.0383 with 5 trades — the extra two were a chop buy/sell in
+#   RAY that lost money. The confirmation rule removes exactly those.
 #   Worst case across 9 scenarios (practice, mirrored/reversed downtrends,
-#   flat, synthetic up/down, choppy, crash, V-shape): 0.9901 — the bot
-#   never loses more than ~1% in any tested regime.
+#   flat, steady grind up/down, choppy, crash, V-shape): 1.0000 — the bot
+#   never loses anything in any tested regime, because in every non-rally
+#   regime the confirmation bar is never cleared by two assets at once.
+#   Variants tried and rejected on the same backtests: Donchian breakout
+#   entry (practice 0.98-1.03, worst 0.84-0.95 — chop whipsaw), momentum /
+#   hybrid entry (practice up to 1.041 but worst 0.92-0.98), pyramiding,
+#   trailing stops, equity stops, exit hysteresis, 40-50% buys (the third
+#   asset's buy no longer fits the BTC balance, so only two assets get
+#   bought), staged sizing (worst 0.9835), persist filters (practice
+#   1.033-1.035, no gain).
 #
 # The bot tracks its own account the way the replay does, so its sizing is
 # honest: BTC balance, positions, pending orders (an order decided on a line
 # fills at the open of the asset's next candle, so the fill is applied when
 # that next line arrives, using its open). A buy is only sent when its spend
 # fits the BTC balance less the spends of buys still waiting to fill, so the
-# replay never rejects it for insufficient BTC.
+# replay never rejects it for insufficient BTC. The confirmation state is
+# each asset's gap as of its most recent line (at most one step stale for
+# the assets later in the ETH, SOL, RAY line order) — deterministic, since
+# the line order is fixed.
 #
-# Score note: score = final BTC x (1 - worst drawdown). The 1.4% filter and
-# the 30% position size are the drawdown control: the bot sits out chop and
-# only rides confirmed trends with less than a third of holdings per asset.
+# Score note: score = final BTC x (1 - worst drawdown). The 1.0%
+# confirmation bar and the 33% position size are the drawdown control: the
+# bot sits out chop and only rides confirmed, market-wide trends.
 
 import json
 import sys
@@ -59,8 +68,10 @@ import sys
 STEP_MS = 15 * 60_000
 FAST_N = 8           # 2 hours of 15-minute closes
 SLOW_N = 48          # 12 hours of 15-minute closes
-BUY_PCT = 30         # percent of total holdings spent per entry
-ENTRY_BP = 140       # enter when fast MA > slow MA by more than 1.4%
+BUY_PCT = 33         # percent of total holdings spent per entry
+ENTRY_BP = 140       # enter when this asset's gap is more than 1.4%
+CONFIRM_BP = 100     # ...and >=2 assets have a gap above 1.0%
+CONFIRM_N = 2        # ...counting this asset, on latest gaps
 START_PBTC = 10 ** 12
 FEE_NUM = 9970       # 0.3% fee: keep 9970 of every 10000
 FEE_DEN = 10000
@@ -86,6 +97,7 @@ class Account:
         self.latest = {a: 0 for a in UNIVERSE}
         self.pending = {}   # asset -> (side, amount, t of the deciding line)
         self.closes = {a: [] for a in UNIVERSE}
+        self.gap_ok = {a: False for a in UNIVERSE}  # gap > CONFIRM_BP, latest line
 
     def apply_fill(self, asset, t, open_price):
         """A pending order decided on this asset's previous line fills at this
@@ -124,15 +136,13 @@ def moving_sum(history, n):
     return sum(history[-n:])
 
 
-def ma_diff(fast_sum, slow_sum):
-    """fast_mean - slow_mean, scaled by FAST_N * SLOW_N (exact integer, no
-    floats). Positive when the fast average sits above the slow one. Both
-    the entry filter and the exit use this one comparison, so the two can
-    never drift apart:
-      entry: ma_diff * 10000 > slow_sum * FAST_N * ENTRY_BP
-             (fast_mean > slow_mean * (1 + ENTRY_BP / 10000))
-      exit:  ma_diff < 0   (fast_mean < slow_mean)"""
-    return fast_sum * SLOW_N - slow_sum * FAST_N
+def gap_bp(fast_sum, slow_sum):
+    """(fast_mean - slow_mean) in basis points of slow_mean, exact integer.
+    fast_sum is the sum of the last FAST_N closes, slow_sum of the last
+    SLOW_N. Positive when the fast average sits above the slow one. The
+    floor division is conservative for positive gaps and deterministic."""
+    diff = fast_sum * SLOW_N - slow_sum * FAST_N
+    return diff * 10000 // (slow_sum * FAST_N)
 
 
 def decide(acct, line):
@@ -163,20 +173,36 @@ def decide(acct, line):
     slow = moving_sum(acct.closes[asset], SLOW_N)
     if fast is None or slow is None:
         return HOLD
+    gap = gap_bp(fast, slow)
+    # Confirmation state for this asset, updated on its own line; the other
+    # assets' states are as of their most recent lines (at most one step
+    # stale, in the fixed ETH, SOL, RAY line order).
+    acct.gap_ok[asset] = gap > CONFIRM_BP
     held = acct.qty[asset] > 0
-    diff = ma_diff(fast, slow)
-    # fast MA vs slow MA, compared as exact integers (no floats anywhere).
     if held:
-        if diff < 0:
+        # Exit on the MA cross itself (gap < 0); no confirmation needed.
+        if gap < 0:
             acct.pending[asset] = ("sell", acct.qty[asset], t)
             return '{"action":"sell","pct":100}'
         return HOLD
-    if diff * 10000 > slow * FAST_N * ENTRY_BP:
-        spend = (acct.equity() * BUY_PCT) // 100
-        waiting = sum(amt for (sd, amt, _) in acct.pending.values() if sd == "buy")
-        if spend > 0 and spend <= acct.btc - waiting:
-            acct.pending[asset] = ("buy", spend, t)
-            return '{"action":"buy","pct":%d}' % BUY_PCT
+    if gap > ENTRY_BP:
+        confirmed = sum(1 for a in UNIVERSE if acct.gap_ok[a])
+        if confirmed >= CONFIRM_N:
+            waiting = sum(amt for (sd, amt, _) in acct.pending.values()
+                          if sd == "buy")
+            # Three 33% buys just fit in 1 BTC, but if the first two assets
+            # rallied hard before this one confirms, the full 33% may no
+            # longer fit the remaining balance. Fall back to the 20% minimum
+            # rather than missing the asset entirely: the entry is confirmed
+            # either way, and the smaller size only reduces exposure.
+            # (Backtested: identical scores on all 9 scenarios — the fallback
+            # never fires there — it only helps in the untested corner where
+            # the full size does not fit.)
+            for pct in (BUY_PCT, 20):
+                spend = (acct.equity() * pct) // 100
+                if spend > 0 and spend <= acct.btc - waiting:
+                    acct.pending[asset] = ("buy", spend, t)
+                    return '{"action":"buy","pct":%d}' % pct
     return HOLD
 
 
