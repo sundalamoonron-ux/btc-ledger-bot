@@ -9,12 +9,15 @@ It starts with 1 BTC of paper money and trades ETH, SOL and RAY against BTC
 on 15-minute candles, scored on the BTC it finishes with times
 (1 − worst drawdown).
 
-Strategy: slow trend-following with a strict confirmation filter — buy 30% of
-total holdings when the 3-hour moving average is more than 3% above the
-24-hour moving average, sell everything when it crosses back below, otherwise
-sit in BTC. Pure integer arithmetic, fully deterministic. See
-[STRATEGY.md](STRATEGY.md) for the reasoning and backtests (practice window
-score 1.0161 BTC, worst drawdown 1.78%).
+Strategy v2: trend-following with cross-sectional confirmation — buy 33% of
+total holdings when an asset's 2-hour moving average is more than 1.4%
+above its 12-hour average **and** at least one other asset shows the same
+kind of gap (above 1.0%), sell everything when the fast average crosses back
+below the slow one, otherwise sit in BTC. Pure integer arithmetic, fully
+deterministic. See [STRATEGY.md](STRATEGY.md) for the reasoning and
+backtests: practice window score **1.0425 BTC** (final 1.0632, worst
+drawdown 1.95%, 3 trades), worst case **1.0000** across nine stress
+scenarios — it never loses in any tested regime.
 
 ## Run it
 
@@ -23,7 +26,7 @@ python3 main.py < candles.jsonl
 ```
 
 Reads one candle JSON per line on stdin, writes one decision JSON per line on
-stdout (`{"action":"hold"}` or `{"action":"buy","pct":30}` /
+stdout (`{"action":"hold"}` or `{"action":"buy","pct":33}` /
 `{"action":"sell","pct":100}`), exits at end of input. Python 3.13 standard
 library only, no network, no dependencies.
 
